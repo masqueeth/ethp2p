@@ -18,8 +18,11 @@ type ShadowDriver struct {
 
 var _ Driver = &ShadowDriver{}
 
-// Close is a no-op for Shadow.
+// Close shuts down Shadow resources.
 func (s *ShadowDriver) Close() error {
+	if s.TraceWriter != nil {
+		return s.TraceWriter.Close()
+	}
 	return nil
 }
 

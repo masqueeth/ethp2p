@@ -87,3 +87,60 @@ func TestTraceWriter_RoundTrip(t *testing.T) {
 		t.Fatal("expected non-empty index")
 	}
 }
+
+func TestTraceWriter_RelayMarkerRoundTripIncludesRelayMetadata(t *testing.T) {
+	var buf bytes.Buffer
+	t0 := time.Date(2025, 3, 9, 12, 0, 0, 0, time.UTC)
+
+	roles := RelayRoleBindings{
+		Source:          intPtr(0),
+		Hop1:            intPtr(1),
+		Hop2:            intPtr(2),
+		Beacon2Boundary: intPtr(3),
+		Observer:        []int{4},
+	}
+	config := json.RawMessage(`{"strategy":"ohttp-relay-model"}`)
+	tw, err := NewTraceWriterWithOptions(&buf, t0, []string{"n0", "n1", "n2", "n3", "n4"}, Topology{}, config, TraceHeaderOptions{
+		Strategy:   StrategyNameOHTTPRelayModel,
+		PathClass:  PathClassA,
+		RelayRoles: &roles,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tw.WriteRelayMarker(t0.Add(150*time.Microsecond), 2, "msg-7", "hop2", string(RelayBoundaryHop2Ingress))
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 lines, got %d:\n%s", len(lines), buf.String())
+	}
+
+	var hdr traceHeader
+	if err := json.Unmarshal([]byte(lines[0]), &hdr); err != nil {
+		t.Fatalf("parse header: %v", err)
+	}
+	if hdr.Strategy != StrategyNameOHTTPRelayModel {
+		t.Fatalf("expected strategy %q, got %q", StrategyNameOHTTPRelayModel, hdr.Strategy)
+	}
+	if hdr.PathClass != PathClassA {
+		t.Fatalf("expected path class %q, got %q", PathClassA, hdr.PathClass)
+	}
+	if hdr.RelayRoles == nil || hdr.RelayRoles.Hop2 == nil || *hdr.RelayRoles.Hop2 != 2 {
+		t.Fatalf("expected relay roles to round-trip, got %+v", hdr.RelayRoles)
+	}
+
+	var ev []any
+	if err := json.Unmarshal([]byte(lines[1]), &ev); err != nil {
+		t.Fatalf("parse relay marker event: %v", err)
+	}
+	if len(ev) != 6 {
+		t.Fatalf("expected relay marker row width 6, got %d (%v)", len(ev), ev)
+	}
+	if ev[2] != "rm" || ev[3] != "msg-7" || ev[4] != "hop2" || ev[5] != string(RelayBoundaryHop2Ingress) {
+		t.Fatalf("unexpected relay marker event payload: %v", ev)
+	}
+}

@@ -257,9 +257,11 @@ def run_simnet_with_topology(
     parent_topology_path: Path,
 ) -> subprocess.CompletedProcess[bytes]:
     """Run simnet simulation with a pre-generated topology."""
+    run_dir = run_dir.resolve()
+
     run_config_path = "run.yaml"
     write_resolved_config(
-        config, strat, str(parent_topology_path), run_dir / run_config_path
+        config, strat, str(parent_topology_path.resolve()), run_dir / run_config_path
     )
 
     binary_path = run_dir / "simnetnode.test"

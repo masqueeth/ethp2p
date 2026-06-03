@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/ethp2p/ethp2p/broadcast"
@@ -16,10 +17,11 @@ import (
 
 // RunConfig is the unified YAML configuration for a simulation run.
 type RunConfig struct {
-	Simulation SimulationConfig `yaml:"simulation"`
-	Strategy   StrategyConfig   `yaml:"strategy"`
-	Workload   WorkloadConfig   `yaml:"workload"`
-	Topology   TopologyConfig   `yaml:"topology"`
+	Simulation SimulationConfig  `yaml:"simulation"`
+	Strategy   StrategyConfig    `yaml:"strategy"`
+	Workload   WorkloadConfig    `yaml:"workload"`
+	Topology   TopologyConfig    `yaml:"topology"`
+	RelayModel *RelayModelConfig `yaml:"relay_model,omitempty"`
 }
 
 // TopologyConfig supports two mutually exclusive modes.
@@ -51,21 +53,56 @@ type strategyRaw struct {
 	Name string `yaml:"name"`
 }
 
+const (
+	StrategyNameRS               = "RS"
+	StrategyNameRSChunkLen       = "RS-ChunkLen"
+	StrategyNameGossipsub        = "gossipsub"
+	StrategyNameDirect           = "direct"
+	StrategyNameOHTTPRelayModel  = "ohttp-relay-model"
+	StrategyNameMASQUERelayModel = "masque-relay-model"
+)
+
+type strategyClass int
+
+const (
+	strategyClassUnknown strategyClass = iota
+	strategyClassRS
+	strategyClassGossipsub
+	strategyClassRelayModel
+)
+
+func classifyStrategy(name string) strategyClass {
+	switch name {
+	case StrategyNameRS, StrategyNameRSChunkLen:
+		return strategyClassRS
+	case StrategyNameGossipsub:
+		return strategyClassGossipsub
+	case StrategyNameDirect, StrategyNameOHTTPRelayModel, StrategyNameMASQUERelayModel:
+		return strategyClassRelayModel
+	default:
+		return strategyClassUnknown
+	}
+}
+
+func isRelayModelStrategy(name string) bool {
+	return classifyStrategy(name) == strategyClassRelayModel
+}
+
 func (sc *StrategyConfig) UnmarshalYAML(value *yaml.Node) error {
 	var raw strategyRaw
 	if err := value.Decode(&raw); err != nil {
 		return fmt.Errorf("decode strategy name: %w", err)
 	}
 	sc.Name = raw.Name
-	switch raw.Name {
-	case "RS", "RS-ChunkLen":
+	switch classifyStrategy(raw.Name) {
+	case strategyClassRS:
 		var cfg RSStrategyConfig
 		if err := value.Decode(&cfg); err != nil {
 			return fmt.Errorf("decode RS strategy config: %w", err)
 		}
 		sc.RS = &cfg
-	case "gossipsub":
-		// no config
+	case strategyClassGossipsub, strategyClassRelayModel:
+		// no additional strategy-specific config yet
 	default:
 		return fmt.Errorf("unknown strategy: %s", raw.Name)
 	}
@@ -126,6 +163,31 @@ func (c *WorkloadConfig) StopTime() time.Duration {
 	return time.Duration(c.StopTimeMinutes * float64(time.Minute))
 }
 
+func (rc *RunConfig) usesRelayModel() bool {
+	return isRelayModelStrategy(rc.Strategy.Name)
+}
+
+func (rc *RunConfig) Validate() error {
+	if rc.RelayModel != nil {
+		if err := rc.RelayModel.Validate(); err != nil {
+			return err
+		}
+	}
+	if rc.usesRelayModel() && rc.RelayModel == nil {
+		return fmt.Errorf("relay_model is required for strategy %s", rc.Strategy.Name)
+	}
+	if rc.usesRelayModel() && rc.RelayModel != nil && rc.Topology.File != "" {
+		topo, err := rc.LoadTopology()
+		if err != nil {
+			return err
+		}
+		if err := rc.RelayModel.ValidateAgainstTopology(topo); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // LoadRunConfig reads and parses a YAML run config from path.
 func LoadRunConfig(path string) (*RunConfig, error) {
 	data, err := os.ReadFile(path)
@@ -136,7 +198,21 @@ func LoadRunConfig(path string) (*RunConfig, error) {
 	if err := yaml.Unmarshal(data, &rc); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
+	rc.resolveRelativePaths(filepath.Dir(path))
+	if err := rc.Validate(); err != nil {
+		return nil, fmt.Errorf("validate config: %w", err)
+	}
 	return &rc, nil
+}
+
+func (rc *RunConfig) resolveRelativePaths(baseDir string) {
+	if rc.Topology.File != "" && !filepath.IsAbs(rc.Topology.File) {
+		rc.Topology.File = filepath.Join(baseDir, rc.Topology.File)
+	}
+	if rc.RelayModel == nil || rc.RelayModel.ReferenceArtifact == nil {
+		return
+	}
+	rc.RelayModel.ReferenceArtifact.ResolveRelativePath(baseDir)
 }
 
 // LoadTopology reads the topology JSON file referenced by Topology.File.
@@ -195,7 +271,13 @@ func GossipsubStrategy() StrategyFunc {
 }
 
 func (rc *RunConfig) BuildTraceHeaderOptions(topo Topology) (TraceHeaderOptions, error) {
-	opts := TraceHeaderOptions{}
+	opts := TraceHeaderOptions{
+		Strategy: rc.Strategy.Name,
+	}
+	if rc.usesRelayModel() && rc.RelayModel != nil {
+		opts.PathClass = rc.RelayModel.PathClass
+		opts.RelayRoles = &rc.RelayModel.Roles
+	}
 	switch rc.Strategy.Name {
 	case "gossipsub":
 		opts.DecoderName = "gossipsub"
@@ -214,11 +296,16 @@ func (rc *RunConfig) BuildTraceHeaderOptions(topo Topology) (TraceHeaderOptions,
 }
 
 func (rc *RunConfig) strategyFunc() (StrategyFunc, error) {
-	switch rc.Strategy.Name {
-	case "RS", "RS-ChunkLen":
+	switch classifyStrategy(rc.Strategy.Name) {
+	case strategyClassRS:
 		return ECStrategy(rs.NewScheme(rc.Strategy.RS.broadcastConfig())), nil
-	case "gossipsub":
+	case strategyClassGossipsub:
 		return GossipsubStrategy(), nil
+	case strategyClassRelayModel:
+		if _, err := newRelayTransportStrategy(rc.Strategy.Name); err != nil {
+			return nil, err
+		}
+		return RelayModelNodeStrategy(), nil
 	default:
 		return nil, fmt.Errorf("unknown strategy: %s", rc.Strategy.Name)
 	}
@@ -239,14 +326,25 @@ func (rc *RunConfig) NewScenario(driver string, logger *slog.Logger) (*Scenario,
 		return nil, err
 	}
 
+	var relayTopology Topology
+	if rc.usesRelayModel() {
+		relayTopology, err = rc.LoadTopology()
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	var drv Driver
 	switch driver {
 	case "shadow":
 		drv = &ShadowDriver{Strategy: newNode}
 	case "simnet":
-		topo, err := rc.LoadTopology()
-		if err != nil {
-			return nil, err
+		topo := relayTopology
+		if !rc.usesRelayModel() {
+			topo, err = rc.LoadTopology()
+			if err != nil {
+				return nil, err
+			}
 		}
 		sd := &SimnetDriver{Strategy: newNode, Topology: topo}
 		if rc.Simulation.TraceFile != "" {
@@ -290,11 +388,33 @@ func (rc *RunConfig) NewScenario(driver string, logger *slog.Logger) (*Scenario,
 		logger = slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{Level: level}))
 	}
 
+	relayScenario, err := rc.relayScenarioConfig(relayTopology)
+	if err != nil {
+		return nil, err
+	}
+
 	return &Scenario{
 		NumMessages:           rc.Workload.NumMessages,
 		MessageSize:           rc.Workload.MessageSize,
 		Driver:                drv,
 		BandwidthLogFrequency: rc.Simulation.BandwidthLogFrequency(),
 		Logger:                logger,
+		RelayModel:            relayScenario,
+	}, nil
+}
+
+func (rc *RunConfig) relayScenarioConfig(topology Topology) (*RelayScenarioConfig, error) {
+	if !rc.usesRelayModel() || rc.RelayModel == nil {
+		return nil, nil
+	}
+	strategy, err := newRelayTransportStrategy(rc.Strategy.Name)
+	if err != nil {
+		return nil, err
+	}
+	return &RelayScenarioConfig{
+		Strategy:  strategy,
+		PathClass: rc.RelayModel.PathClass,
+		Roles:     rc.RelayModel.Roles,
+		Topology:  topology,
 	}, nil
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -84,4 +85,95 @@ func TestTraceScenario(t *testing.T) {
 		require.NoError(t, os.WriteFile(outPath, buf.Bytes(), 0644))
 		t.Logf("trace written to %s (%d bytes)", outPath, buf.Len())
 	})
+}
+
+func TestTraceScenario_RelayModelWritesExplicitRoleMarkers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tracePath := t.TempDir() + "/relay-model.bctrace"
+		scenario := newRelayModelScenarioForTest(t, StrategyNameOHTTPRelayModel, tracePath)
+		defer scenario.Close()
+
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+
+		_, err := RunSimnetScenario(ctx, scenario, 5*time.Millisecond)
+		require.NoError(t, err)
+		require.NoError(t, scenario.Driver.(*SimnetDriver).TraceWriter.Close())
+
+		roleBoundaries := readRelayMarkerRoleBoundaries(t, tracePath)
+		require.Contains(t, roleBoundaries, "source:source_emit")
+		require.Contains(t, roleBoundaries, "hop1:hop1_ingress")
+		require.Contains(t, roleBoundaries, "hop2:hop2_ingress")
+		require.Contains(t, roleBoundaries, "beacon2_boundary:beacon2_boundary_accept")
+		require.Contains(t, roleBoundaries, "observer:observer_first_seen")
+	})
+}
+
+func TestTraceScenario_RelayModelDoesNotWriteTraceMarkersWhenMarkerDeliveryFails(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tracePath := t.TempDir() + "/relay-model-blocked-marker.bctrace"
+		scenario := newRelayModelScenarioForTest(t, StrategyNameOHTTPRelayModel, tracePath)
+
+		published := make(chan NodeEvent, 1)
+		blockedMarkers := make(chan RelayMarkerEvent)
+		scenario.PushEventsTo(published, nil, nil)
+		scenario.PushRelayMarkersTo(blockedMarkers)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		collector := scenario.NewStatsCollector()
+		statsCh := make(chan ScenarioStats, 1)
+		go func() {
+			statsCh <- collector.Run(ctx)
+		}()
+
+		node, err := scenario.NewNode(ctx, *scenario.RelayModel.Roles.Source)
+		require.NoError(t, err)
+		defer node.Close()
+
+		done := make(chan struct{}, 1)
+		go func() {
+			scenario.RunNode(ctx, node, nil, 5*time.Millisecond)
+			done <- struct{}{}
+		}()
+
+		<-published
+		scenario.Close()
+		cancel()
+		<-done
+
+		stats := <-statsCh
+		require.Empty(t, stats.RelayMarkers, "failed relay-marker delivery should not surface partial marker stats")
+
+		roleBoundaries := readRelayMarkerRoleBoundaries(t, tracePath)
+		require.Empty(t, roleBoundaries, "trace should only contain relay markers that were actually delivered")
+	})
+}
+
+func readRelayMarkerRoleBoundaries(t *testing.T, tracePath string) []string {
+	t.Helper()
+
+	data, err := os.ReadFile(tracePath)
+	require.NoError(t, err)
+
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	require.GreaterOrEqual(t, len(lines), 2, "expected at least header and footer")
+
+	var roleBoundaries []string
+	for _, line := range lines[1 : len(lines)-1] {
+		var ev []any
+		require.NoError(t, json.Unmarshal([]byte(line), &ev))
+		if len(ev) < 6 {
+			continue
+		}
+		if code, _ := ev[2].(string); code != "rm" {
+			continue
+		}
+		role, _ := ev[4].(string)
+		boundary, _ := ev[5].(string)
+		roleBoundaries = append(roleBoundaries, role+":"+boundary)
+	}
+
+	return roleBoundaries
 }

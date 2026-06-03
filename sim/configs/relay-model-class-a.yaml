@@ -1,0 +1,35 @@
+name: relay-model-class-a
+description: Relay-aware fixture for path class A
+
+simulation:
+  driver: simnet
+  log_level: info
+  trace_file: trace.bctrace
+
+strategies:
+  - name: direct
+  - name: ohttp-relay-model
+  - name: masque-relay-model
+
+relay_model:
+  path_class: A
+  roles:
+    source: 0
+    hop1: 1
+    hop2: 2
+    beacon2_boundary: 3
+    observer:
+      - 4
+
+workload:
+  num_messages: 1
+  message_size: 100000
+  publish_wait_seconds: 5.0
+  stop_time_minutes: 30.0
+
+topology:
+  generate:
+    num_nodes: 5
+    degree: 2
+    type: ring
+    seed: 42

@@ -124,6 +124,9 @@ func (s *SimnetDriver) Start() {
 // Close shuts down the simnet simulation.
 func (s *SimnetDriver) Close() error {
 	s.simnet.Close()
+	if s.TraceWriter != nil {
+		return s.TraceWriter.Close()
+	}
 	return nil
 }
 

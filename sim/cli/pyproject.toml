@@ -21,3 +21,8 @@ typeCheckingMode = "standard"
 
 [tool.hatch.build.targets.wheel]
 packages = ["simctl"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.0.3",
+]

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import gzip
+import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 
 @dataclass
@@ -384,3 +387,478 @@ def print_table(results: list[RunStats]) -> None:
             print(f"  [{mark}]  {label}")
 
     print()
+
+
+RELAY_MODEL_SECONDS_PER_SLOT = 12
+RELAY_MODEL_DEADLINE_MS = 12_000
+RELAY_MODEL_DIRECT_MODE_CAVEAT = (
+    "modeled-only: direct mode keeps relay_cell_overhead_ms null and reuses "
+    "downstream_mesh_ms as the full source-to-observer baseline span because no "
+    "real beacon2 boundary exists"
+)
+_REFERENCE_SCENARIO_BY_MODE = {
+    "direct": "direct",
+    "ohttp-relay-model": "ohttp",
+    "masque-relay-model": "masque",
+}
+
+
+class RelayModelAnalysisError(ValueError):
+    """Raised when a relay-aware run cannot be normalized into relay-model metrics."""
+
+
+def _null_percentiles() -> dict[str, Any]:
+    return {"p50": None, "p75": None, "p90": None, "p95": None, "p99": None, "count": 0}
+
+
+def _percentile_set(values: list[float]) -> dict[str, Any]:
+    if not values:
+        return _null_percentiles()
+
+    ordered = sorted(values)
+
+    def pick(p: float) -> float:
+        idx = min(int(len(ordered) * p), len(ordered) - 1)
+        return round(float(ordered[idx]), 3)
+
+    return {
+        "p50": pick(0.50),
+        "p75": pick(0.75),
+        "p90": pick(0.90),
+        "p95": pick(0.95),
+        "p99": pick(0.99),
+        "min": round(float(ordered[0]), 3),
+        "max": round(float(ordered[-1]), 3),
+        "count": len(ordered),
+    }
+
+
+STACK_BOUNDARY = "stack_internal_broadcast"
+STACK_REQUIRED_MARKERS = [
+    "stack_broadcast_attempt",
+    "stack_internal_broadcast_begin",
+    "stack_internal_broadcast_end",
+]
+STACK_REQUIRED_FIELDS = [
+    "message_id",
+    "slot",
+    "subnet",
+    "committee_index",
+    "beacon_block_root",
+    "boundary_label",
+    "mode",
+]
+
+class StackSummaryError(ValueError):
+    """Raised when stack broadcaster markers cannot produce a stack-summary."""
+
+
+def _default_stack_batching(mode: str) -> dict[str, Any]:
+    enabled = mode.endswith("+batching")
+    return {
+        "enabled": enabled,
+        "max_delay_ms": 25 if enabled else 0,
+        "max_messages": 64,
+        "max_payload_bytes": 1350,
+        "padding_mode": "packing_only" if enabled else "none",
+        "reorder_mode": "same_slot_random" if enabled else "off",
+        "reorder_scope": "same_slot_only" if enabled else "none",
+    }
+
+
+def _validate_stack_event(event: dict[str, Any], mode: str) -> None:
+    missing = [field for field in STACK_REQUIRED_FIELDS if field not in event]
+    if missing:
+        raise StackSummaryError(f"stack marker is missing required fields: {', '.join(missing)}")
+    marker = event.get("marker")
+    if marker not in STACK_REQUIRED_MARKERS:
+        raise StackSummaryError(f"unsupported stack marker: {marker!r}")
+    if event["boundary_label"] != STACK_BOUNDARY:
+        raise StackSummaryError(f"boundary_label must be {STACK_BOUNDARY}")
+    if event["mode"] != mode:
+        raise StackSummaryError(f"stack marker mode {event['mode']!r} does not match summary mode {mode!r}")
+
+
+def normalize_stack_summary(
+    events: list[dict[str, Any]],
+    *,
+    run_id: str,
+    mode: str = "stack",
+    batching: dict[str, Any] | None = None,
+    topology: dict[str, Any] | None = None,
+    config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Normalize Prysm stack broadcaster markers into the stack-summary contract."""
+    if mode not in {"stack", "stack+batching"}:
+        raise StackSummaryError(f"unsupported stack mode: {mode}")
+
+    by_message: dict[str, dict[str, dict[str, Any]]] = {}
+    for event in events:
+        if not isinstance(event, dict):
+            raise StackSummaryError("stack marker event must be an object")
+        marker = event.get("marker")
+        _validate_stack_event(event, mode)
+        by_message.setdefault(str(event["message_id"]), {})[str(marker)] = event
+
+    if not by_message:
+        raise StackSummaryError("no stack markers found")
+
+    elapsed_ms: list[float] = []
+    for message_id, markers in sorted(by_message.items()):
+        missing = [name for name in STACK_REQUIRED_MARKERS if name not in markers]
+        if missing:
+            raise StackSummaryError(
+                f"message {message_id} missing required stack markers: {', '.join(missing)}"
+            )
+        begin = markers["stack_internal_broadcast_begin"]
+        end = markers["stack_internal_broadcast_end"]
+        begin_ms = float(begin.get("begin_ms", begin.get("at_ms", -1)))
+        end_ms = float(end.get("end_ms", -1))
+        if begin_ms < 0 or end_ms < 0:
+            raise StackSummaryError(f"message {message_id} missing begin_ms or end_ms")
+        if end_ms < begin_ms:
+            raise StackSummaryError(f"message {message_id} has reversed stack marker ordering")
+        elapsed_ms.append(round(end_ms - begin_ms, 3))
+
+    marker_dictionary = {
+        "required_markers": STACK_REQUIRED_MARKERS,
+        "required_fields": STACK_REQUIRED_FIELDS,
+        "boundary_label": STACK_BOUNDARY,
+        "mode": mode,
+        "ordering": {
+            "begin_before_end": True,
+            "missing_markers_rejected": True,
+            "reversed_sequences_rejected": True,
+        },
+        "message_count": len(by_message),
+    }
+    return {
+        "schema_version": "stack.summary.v1",
+        "run_id": run_id,
+        "mode": mode,
+        "runtime_family": "stack",
+        "transport": "direct",
+        "evidence_level": "integration-backed",
+        "boundary_label": STACK_BOUNDARY,
+        "boundary_labels": [STACK_BOUNDARY],
+        "batching": batching or _default_stack_batching(mode),
+        "normalized_policy": {
+            "proof_note": "Internal broadcaster boundary; beacon2 /relay/publish and observer receipt are outside this proof claim.",
+            "reorder_note": "Repeated-run statistical comparison only; no seed replay contract.",
+        },
+        "topology": topology or {"regions": 1, "hosts": 1, "path_class": "local", "observer_count": 0},
+        "config": config or {"deadline_ms": RELAY_MODEL_DEADLINE_MS, "seconds_per_slot": RELAY_MODEL_SECONDS_PER_SLOT, "duration_s": 0},
+        "metrics": {
+            "latency": {"broadcaster_seam_ms": _percentile_set(elapsed_ms)},
+            "delivery": {},
+            "failures": {},
+            "batching": {},
+        },
+        "receipts": {
+            "observer_backed": False,
+            "observer_regions": [],
+            "total_receipts": 0,
+            "matched_messages": 0,
+            "receipt_files": [],
+        },
+        "event_summary": {
+            "total_source_events": len(by_message),
+            "total_observer_receipts": 0,
+            "total_merged_events": len(events),
+            "stack_boundary_markers": marker_dictionary,
+        },
+    }
+
+
+def _load_yaml(path: Path) -> dict[str, Any]:
+    import yaml
+
+    with open(path, encoding="utf-8") as f:
+        data = yaml.safe_load(f)
+    if not isinstance(data, dict):
+        raise RelayModelAnalysisError(f"expected YAML object in {path}")
+    return data
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        raise RelayModelAnalysisError(f"expected JSON object in {path}")
+    return data
+
+
+def _open_trace_text(path: Path):
+    if path.suffix == ".gz":
+        return gzip.open(path, "rt", encoding="utf-8")
+    return open(path, encoding="utf-8")
+
+
+def _read_trace(path: Path) -> tuple[dict[str, Any], list[list[Any]]]:
+    with _open_trace_text(path) as f:
+        lines = [line.strip() for line in f if line.strip()]
+    if len(lines) < 2:
+        raise RelayModelAnalysisError(f"trace file is incomplete: {path}")
+
+    header = json.loads(lines[0])
+    if not isinstance(header, dict):
+        raise RelayModelAnalysisError(f"trace header must be a JSON object: {path}")
+
+    events: list[list[Any]] = []
+    for line in lines[1:-1]:
+        row = json.loads(line)
+        if not isinstance(row, list):
+            raise RelayModelAnalysisError(f"trace event must be a JSON array: {path}")
+        events.append(row)
+
+    return header, events
+
+
+def _locate_trace(run_dir: Path, strategy_dir: Path, trace_name: str = "trace.bctrace") -> Path:
+    candidates = [
+        run_dir / "traces" / f"{strategy_dir.name}.{trace_name}.gz",
+        run_dir / "traces" / f"{strategy_dir.name}.{trace_name}",
+        strategy_dir / f"{trace_name}.gz",
+        strategy_dir / trace_name,
+    ]
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    raise RelayModelAnalysisError(
+        f"trace file not found for strategy {strategy_dir.name}: expected one of {[str(c) for c in candidates]}"
+    )
+
+
+def _collect_relay_markers(events: list[list[Any]]) -> tuple[dict[str, dict[str, Any]], int]:
+    markers: dict[str, dict[str, Any]] = {}
+    relay_event_count = 0
+    for row in events:
+        if len(row) < 6 or row[2] != "rm":
+            continue
+        relay_event_count += 1
+        ts_us = float(row[0])
+        node = int(row[1])
+        message_id = str(row[3])
+        boundary = str(row[5])
+        msg = markers.setdefault(message_id, {"observer_nodes": set()})
+        ts_ms = ts_us / 1000.0
+        msg[boundary] = ts_ms
+        if boundary == "observer_first_seen":
+            msg["observer_nodes"].add(node)
+    return markers, relay_event_count
+
+
+def _relay_model_strategy_to_scenario(strategy_name: str) -> str:
+    scenario = _REFERENCE_SCENARIO_BY_MODE.get(strategy_name)
+    if scenario is None:
+        raise RelayModelAnalysisError(f"unsupported relay-model strategy for relay-model reporting: {strategy_name}")
+    return scenario
+
+
+def _build_topology_block(header: dict[str, Any], path_class: str) -> dict[str, Any]:
+    topology = header.get("topology")
+    if not isinstance(topology, dict):
+        raise RelayModelAnalysisError("trace header is missing topology")
+    roles = header.get("relay_roles")
+    if not isinstance(roles, dict):
+        raise RelayModelAnalysisError("trace header is missing relay_roles")
+
+    source = roles.get("source")
+    hop1 = roles.get("hop1")
+    hop2 = roles.get("hop2")
+    beacon2 = roles.get("beacon2_boundary")
+    observers = roles.get("observer") or []
+    nodes = topology.get("nodes") or []
+
+    return {
+        "regions": 0,
+        "hosts": len(nodes) if isinstance(nodes, list) else 0,
+        "path_class": path_class,
+        "paths": [
+            {
+                "source": f"node{source}" if source is not None else "—",
+                "hop1": f"node{hop1}" if hop1 is not None else "—",
+                "hop2_beacon2": (
+                    f"node{hop2}->node{beacon2}"
+                    if hop2 is not None and beacon2 is not None
+                    else "—"
+                ),
+                "label": path_class,
+            }
+        ],
+        "observer_count": len(observers) if isinstance(observers, list) else 0,
+        "observer_regions": [],
+    }
+
+
+def _build_delivery_and_failures(
+    strategy_name: str,
+    markers: dict[str, dict[str, Any]],
+    total_emitted: int,
+    expected_observers: int,
+    deadline_ms: int,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    relay_cell_vals: list[float] = []
+    downstream_vals: list[float] = []
+    end_to_end_vals: list[float] = []
+
+    observed_any = 0
+    observed_all = 0
+    seen_before_deadline = 0
+    partial_observed = 0
+    late_observed = 0
+    relay_failed_before_beacon2 = 0
+    beacon2_unobserved = 0
+    source_send_failed = max(total_emitted - len(markers), 0)
+
+    total_receipts = 0
+    total_source_events = 0
+    for marker in markers.values():
+        source_emit = marker.get("source_emit")
+        beacon2 = marker.get("beacon2_boundary_accept")
+        observer = marker.get("observer_first_seen")
+        observer_nodes = marker.get("observer_nodes", set())
+        if source_emit is not None:
+            total_source_events += 1
+        total_receipts += len(observer_nodes)
+
+        if source_emit is not None and observer is not None:
+            span = round(float(observer - source_emit), 3)
+            end_to_end_vals.append(span)
+            if strategy_name == "direct":
+                downstream_vals.append(span)
+            elif beacon2 is not None:
+                downstream_vals.append(round(float(observer - beacon2), 3))
+        if strategy_name != "direct" and source_emit is not None and beacon2 is not None:
+            relay_cell_vals.append(round(float(beacon2 - source_emit), 3))
+
+        has_observer = bool(observer_nodes)
+        all_observers = expected_observers > 0 and len(observer_nodes) >= expected_observers
+        if has_observer:
+            observed_any += 1
+            if all_observers:
+                observed_all += 1
+            else:
+                partial_observed += 1
+            if source_emit is not None and observer is not None and observer-source_emit <= deadline_ms:
+                seen_before_deadline += 1
+            elif source_emit is not None and observer is not None:
+                late_observed += 1
+        elif strategy_name != "direct" and beacon2 is not None:
+            beacon2_unobserved += 1
+        elif strategy_name != "direct" and source_emit is not None:
+            relay_failed_before_beacon2 += 1
+
+    denom = total_emitted or 1
+    delivery = {
+        "observer_receipt_rate": observed_any / denom,
+        "all_observers_receipt_rate": observed_all / denom,
+        "end_to_end_success_rate": observed_any / denom,
+        "seen_before_deadline_ratio": seen_before_deadline / denom,
+        "partial_receipt_rate": partial_observed / denom,
+        "drop_rate": max(total_emitted - observed_any, 0) / denom,
+        "late_receipt_rate": late_observed / denom,
+    }
+    failures = {
+        "source_send_failed": source_send_failed,
+        "relay_path_failed_before_beacon2": relay_failed_before_beacon2,
+        "beacon2_accepted_but_unobserved": beacon2_unobserved,
+        "partially_observed": partial_observed,
+        "fully_observed": observed_all,
+        "observed_after_deadline": late_observed,
+        "total_emitted": total_emitted,
+        "total_dropped": max(total_emitted - observed_any, 0),
+    }
+    event_summary = {
+        "total_source_events": total_source_events,
+        "total_observer_receipts": total_receipts,
+    }
+    metrics = {
+        "latency": {
+            "relay_cell_overhead_ms": _null_percentiles() if strategy_name == "direct" else _percentile_set(relay_cell_vals),
+            "downstream_mesh_ms": _percentile_set(downstream_vals),
+            "end_to_end_ms": _percentile_set(end_to_end_vals),
+        },
+        "delivery": delivery,
+        "failures": failures,
+    }
+    return metrics, failures, event_summary
+
+
+def analyze_relay_model_run(run_dir: Path) -> list[dict[str, Any]]:
+    """Analyze one relay-aware simctl run directory into per-strategy relay-model summaries."""
+    run_dir = Path(run_dir)
+    manifest = _read_json(run_dir / "manifest.json")
+    strategy_root = run_dir / "strategies"
+    if not strategy_root.exists():
+        raise RelayModelAnalysisError(f"strategies directory not found: {strategy_root}")
+
+    summaries: list[dict[str, Any]] = []
+    for strategy_dir in sorted(p for p in strategy_root.iterdir() if p.is_dir()):
+        run_yaml = strategy_dir / "run.yaml"
+        if not run_yaml.exists():
+            continue
+        cfg = _load_yaml(run_yaml)
+        strategy = cfg.get("strategy") or {}
+        strategy_name = strategy.get("name")
+        if not isinstance(strategy_name, str) or strategy_name not in _REFERENCE_SCENARIO_BY_MODE:
+            continue
+
+        trace_name = str(((cfg.get("simulation") or {}).get("trace_file") or "trace.bctrace"))
+        trace_path = _locate_trace(run_dir, strategy_dir, trace_name=trace_name)
+        header, events = _read_trace(trace_path)
+        path_class = header.get("path_class")
+        if not isinstance(path_class, str) or not path_class:
+            raise RelayModelAnalysisError(f"trace header missing path_class for strategy {strategy_name}")
+
+        workload = cfg.get("workload") or {}
+        total_emitted = int(workload.get("num_messages") or 0)
+        duration_s = int(round(float(workload.get("stop_time_minutes") or 0) * 60))
+        roles = (cfg.get("relay_model") or {}).get("roles") or {}
+        observer_nodes = roles.get("observer") or []
+        expected_observers = len(observer_nodes) if isinstance(observer_nodes, list) else 0
+        markers, relay_event_count = _collect_relay_markers(events)
+        metrics, failures, event_summary = _build_delivery_and_failures(
+            strategy_name,
+            markers,
+            total_emitted=total_emitted,
+            expected_observers=expected_observers,
+            deadline_ms=RELAY_MODEL_DEADLINE_MS,
+        )
+        event_summary["total_merged_events"] = relay_event_count
+        scenario = _relay_model_strategy_to_scenario(strategy_name)
+
+        summary = {
+            "run_id": f"{run_dir.name}-{strategy_name}",
+            "scenario": scenario,
+            "path_class": path_class,
+            "timestamp": manifest.get("completed_at") or manifest.get("started_at"),
+            "topology": _build_topology_block(header, path_class),
+            "config": {
+                "deadline_ms": RELAY_MODEL_DEADLINE_MS,
+                "seconds_per_slot": RELAY_MODEL_SECONDS_PER_SLOT,
+                "duration_s": duration_s,
+                "run_count": total_emitted,
+            },
+            "clock_sync": None,
+            "metrics": metrics,
+            "receipts": {
+                "observer_backed": True,
+                "observer_regions": [],
+                "total_receipts": event_summary["total_observer_receipts"],
+                "matched_messages": int(metrics["delivery"]["observer_receipt_rate"] * total_emitted),
+                "receipt_files": [],
+            },
+            "event_summary": event_summary,
+            "dry_run": False,
+            "comparison": {
+                "modeled_mode": strategy_name,
+                "modeled_only": True,
+                "caveats": [RELAY_MODEL_DIRECT_MODE_CAVEAT] if strategy_name == "direct" else ["modeled-only: relay-aware simulation, not real relay runtime evidence"],
+            },
+        }
+        summaries.append(summary)
+
+    if not summaries:
+        raise RelayModelAnalysisError(f"no relay-model strategies found in {run_dir}")
+    return summaries

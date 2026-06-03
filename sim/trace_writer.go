@@ -11,13 +11,16 @@ import (
 
 // traceHeader is the first line of a .bctrace file.
 type traceHeader struct {
-	V           int             `json:"v"`
-	T0          time.Time       `json:"t0"`
-	Nodes       []string        `json:"nodes"`
-	Topology    Topology        `json:"topology"`
-	Config      json.RawMessage `json:"config"`
-	DecoderName string          `json:"decoderName,omitempty"`
-	PeerIDs     []string        `json:"peer_ids,omitempty"`
+	V           int                `json:"v"`
+	T0          time.Time          `json:"t0"`
+	Nodes       []string           `json:"nodes"`
+	Topology    Topology           `json:"topology"`
+	Config      json.RawMessage    `json:"config"`
+	DecoderName string             `json:"decoderName,omitempty"`
+	PeerIDs     []string           `json:"peer_ids,omitempty"`
+	Strategy    string             `json:"strategy,omitempty"`
+	PathClass   string             `json:"path_class,omitempty"`
+	RelayRoles  *RelayRoleBindings `json:"relay_roles,omitempty"`
 }
 
 // traceFooter is the last line of a .bctrace file.
@@ -32,17 +35,23 @@ type traceFooter struct {
 type TraceWriter struct {
 	mu     sync.Mutex
 	w      *bufio.Writer
+	closer io.Closer
+	closed bool
 	t0     time.Time
 	offset int
 
 	indexIntervalUs int64
 	lastIndexTs     int64
+	maxEventTs      int64
 	index           [][2]int
 }
 
 type TraceHeaderOptions struct {
 	DecoderName string
 	PeerIDs     []string
+	Strategy    string
+	PathClass   string
+	RelayRoles  *RelayRoleBindings
 }
 
 const defaultIndexInterval = 100_000 // 100ms in microseconds
@@ -63,6 +72,9 @@ func NewTraceWriterWithOptions(w io.Writer, t0 time.Time, nodes []string, topolo
 		Config:      config,
 		DecoderName: opts.DecoderName,
 		PeerIDs:     opts.PeerIDs,
+		Strategy:    opts.Strategy,
+		PathClass:   opts.PathClass,
+		RelayRoles:  opts.RelayRoles,
 	}
 	data, err := json.Marshal(hdr)
 	if err != nil {
@@ -74,6 +86,7 @@ func NewTraceWriterWithOptions(w io.Writer, t0 time.Time, nodes []string, topolo
 	}
 	return &TraceWriter{
 		w:               bw,
+		closer:          writerCloser(w),
 		t0:              t0,
 		offset:          len(data),
 		indexIntervalUs: defaultIndexInterval,
@@ -96,6 +109,9 @@ func (tw *TraceWriter) WriteEvent(ts time.Time, node int, ev string, args ...any
 	tw.mu.Lock()
 	defer tw.mu.Unlock()
 
+	if usec > tw.maxEventTs {
+		tw.maxEventTs = usec
+	}
 	if usec-tw.lastIndexTs >= tw.indexIntervalUs {
 		tw.index = append(tw.index, [2]int{int(usec), tw.offset})
 		tw.lastIndexTs = usec
@@ -104,11 +120,23 @@ func (tw *TraceWriter) WriteEvent(ts time.Time, node int, ev string, args ...any
 	tw.offset += len(data)
 }
 
+// WriteRelayMarker writes an explicit relay role/boundary marker event.
+func (tw *TraceWriter) WriteRelayMarker(ts time.Time, node int, messageID, role, boundary string) {
+	tw.WriteEvent(ts, node, "rm", messageID, role, boundary)
+}
+
 // Close writes the footer and flushes.
 func (tw *TraceWriter) Close() error {
 	tw.mu.Lock()
 	defer tw.mu.Unlock()
+	if tw.closed {
+		return nil
+	}
+	tw.closed = true
 	duration := time.Since(tw.t0).Microseconds()
+	if tw.maxEventTs > duration {
+		duration = tw.maxEventTs
+	}
 	footer := traceFooter{End: true, Duration: duration, Index: tw.index}
 	data, err := json.Marshal(footer)
 	if err != nil {
@@ -118,5 +146,18 @@ func (tw *TraceWriter) Close() error {
 	if _, err := tw.w.Write(data); err != nil {
 		return fmt.Errorf("write trace footer: %w", err)
 	}
-	return tw.w.Flush()
+	if err := tw.w.Flush(); err != nil {
+		return err
+	}
+	if tw.closer != nil {
+		return tw.closer.Close()
+	}
+	return nil
+}
+
+func writerCloser(w io.Writer) io.Closer {
+	if closer, ok := w.(io.Closer); ok {
+		return closer
+	}
+	return nil
 }
